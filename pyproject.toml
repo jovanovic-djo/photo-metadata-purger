@@ -8,6 +8,7 @@ version = "0.1.0"
 description = "Losslessly strip EXIF, GPS, XMP and other metadata from photos"
 readme = "README.md"
 requires-python = ">=3.9"
+license = { file = "LICENSE" }
 dependencies = []
 
 [project.optional-dependencies]

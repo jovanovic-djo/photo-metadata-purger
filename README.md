@@ -48,3 +48,7 @@ embedded thumbnails, vendor data, and anything appended to the file.
 pip install -e ".[dev]"
 pytest
 ```
+
+## License
+
+[MIT](LICENSE)
