@@ -7,6 +7,9 @@ Orientation is the one EXIF value kept, in a freshly built minimal EXIF block.
 import struct
 import zlib
 
+from .errors import PurgeError
+from .heif import is_heif, purge_heif
+
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 EXIF_HEADER = b"Exif\x00\x00"
 
@@ -21,10 +24,6 @@ WEBP_FLAG_EXIF = 0x08
 WEBP_FLAG_XMP = 0x04
 
 
-class PurgeError(ValueError):
-    """The image is unsupported or malformed."""
-
-
 def purge(data: bytes) -> bytes:
     """Return a copy of an image file's bytes with its metadata removed."""
     if data.startswith(b"\xff\xd8\xff"):
@@ -33,7 +32,9 @@ def purge(data: bytes) -> bytes:
         return _purge_png(data)
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return _purge_webp(data)
-    raise PurgeError("unsupported format (only JPEG, PNG and WebP are supported)")
+    if is_heif(data):
+        return purge_heif(data)
+    raise PurgeError("unsupported format (only JPEG, PNG, WebP, HEIC and AVIF are supported)")
 
 
 def _read_orientation(exif: bytes) -> int:

@@ -71,9 +71,9 @@ def test_name_collision_is_reported(photo, tmp_path):
 
 
 def test_unsupported_photo_in_folder_is_reported(photo, capsys):
-    (photo.parent / "phone.heic").write_bytes(b"\x00\x00\x00\x18ftypheic")
+    (photo.parent / "scan.tiff").write_bytes(b"II*\x00")
     assert main([str(photo.parent)]) == 1
-    assert "phone.heic: unsupported" in capsys.readouterr().err
+    assert "scan.tiff: unsupported" in capsys.readouterr().err
 
 
 def test_missing_file(tmp_path):
