@@ -7,13 +7,17 @@ import sys
 import tempfile
 from pathlib import Path
 
-from .strip import PurgeError, purge
+from .errors import PurgeError
+from .strip import purge
 
 SUFFIX = "_clean"
-SUPPORTED = {".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp"}
+SUPPORTED = {
+    ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp",
+    ".heic", ".heif", ".hif", ".avif",
+}
 # Found in folders too, so they are reported rather than silently left uncleaned.
 UNSUPPORTED = {
-    ".heic", ".heif", ".avif", ".tif", ".tiff", ".gif", ".jxl",
+    ".tif", ".tiff", ".gif", ".jxl",
     ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2", ".raf",
 }
 
@@ -22,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="photo-purge",
         description="Losslessly remove metadata (EXIF, GPS, XMP, comments, thumbnails) "
-        "from JPEG, PNG and WebP photos.",
+        "from JPEG, PNG, WebP, HEIC and AVIF photos.",
     )
     parser.add_argument("paths", nargs="+", type=Path, help="photos or folders")
     where = parser.add_mutually_exclusive_group()

@@ -1,5 +1,6 @@
 """Losslessly strip metadata from photos."""
 
-from .strip import PurgeError, purge
+from .errors import PurgeError
+from .strip import purge
 
 __all__ = ["PurgeError", "purge"]

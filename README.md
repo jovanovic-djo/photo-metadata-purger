@@ -1,6 +1,6 @@
 # photo-metadata-purger
 
-Remove metadata from JPEG, PNG and WebP photos before you share them.
+Remove metadata from JPEG, PNG, WebP, HEIC and AVIF photos before you share them.
 
 The image data is copied as is, never re-encoded, so there is no quality loss.
 There are no runtime dependencies beyond Python 3.9+.
@@ -26,20 +26,26 @@ photo could not be cleaned.
 ## What is removed
 
 EXIF (GPS, camera, serial numbers, dates), XMP, IPTC, comments, text chunks,
-embedded thumbnails, vendor data, and anything appended to the file.
+embedded thumbnails, vendor data, and anything appended to the file. In HEIC and
+AVIF, depth maps and portrait mattes are removed too.
 
 ## What is kept
 
 - Image data, transparency and animation
 - Colour information, including the ICC profile, and pixel density
+- HDR gain maps in HEIC and AVIF
 - Orientation, if the photo is rotated, so that it still displays correctly
 
 ## Limitations
 
-- HEIC, AVIF, TIFF, GIF and RAW files are not supported. They are reported as
+- TIFF, GIF and RAW files, and animated HEIC and AVIF files, are not supported. They are reported as
   errors and left untouched.
 - Motion Photo video and HDR gain maps stored in a JPEG are removed. The
   standard image remains.
+- Some HEIC files keep part of their HDR settings in EXIF. Without it, viewers may
+  show the standard version even though the gain map is still there.
+- Settings that a video encoder wrote inside the compressed image data of HEIC and
+  AVIF files are not removed.
 - File names are not changed, and anything visible in the picture stays visible.
 
 ## Development
