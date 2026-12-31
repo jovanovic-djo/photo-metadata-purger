@@ -8,6 +8,7 @@ import tempfile
 from pathlib import Path
 
 from .errors import PurgeError
+from .inspect import inspect
 from .strip import purge
 
 SUFFIX = "_clean"
@@ -34,6 +35,13 @@ def build_parser() -> argparse.ArgumentParser:
     where.add_argument("--in-place", action="store_true", help="overwrite the originals")
     parser.add_argument("-r", "--recursive", action="store_true", help="include subfolders")
     parser.add_argument("-f", "--force", action="store_true", help="replace existing copies")
+    parser.add_argument(
+        "--rename", action="store_true",
+        help="give copies neutral names (photo_0001.jpg), as names can reveal dates",
+    )
+    parser.add_argument(
+        "--show", action="store_true", help="list the metadata found and write nothing"
+    )
     parser.add_argument("-n", "--dry-run", action="store_true", help="write nothing")
     return parser
 
@@ -67,8 +75,33 @@ def write_atomic(dest: Path, data: bytes, mode_from: Path) -> None:
         raise
 
 
+def neutral_path(folder: Path, ending: str, written: set) -> Path:
+    """Return the first unused numbered path in a folder."""
+    number = 1
+    while True:
+        path = folder / f"photo_{number:04}{ending}"
+        if not path.exists() and path.resolve() not in written:
+            return path
+        number += 1
+
+
+def show(source: Path) -> None:
+    found = inspect(source.read_bytes())
+    print(source if found else f"{source}: no metadata found")
+    for category, entries in found.items():
+        print(f"  {category}")
+        for label, value in entries:
+            print(f"    {label}: {value}" if value else f"    {label}")
+
+
 def main(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.rename and args.in_place:
+        parser.error("--rename cannot be used with --in-place")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):  # metadata can hold any character
+            stream.reconfigure(errors="replace")
     failures = 0
 
     def fail(path, reason):
@@ -86,6 +119,14 @@ def main(argv=None) -> int:
         else:
             fail(path, "not found")
 
+    if args.show:
+        for source, _ in jobs:
+            try:
+                show(source)
+            except (PurgeError, OSError) as exc:
+                fail(source, exc)
+        return 1 if failures else 0
+
     sources = {source.resolve() for source, _ in jobs}
     written = set()
     cleaned = 0
@@ -96,6 +137,12 @@ def main(argv=None) -> int:
             dest = args.output_dir / relative
         else:
             dest = source.with_name(source.stem + SUFFIX + source.suffix)
+
+        if args.rename:
+            ending = source.suffix.lower()
+            if not args.output_dir:
+                ending = SUFFIX + ending  # so that later runs skip it
+            dest = neutral_path(dest.parent, ending, written)
 
         if not args.in_place:
             if dest.resolve() in sources:
@@ -117,8 +164,13 @@ def main(argv=None) -> int:
             continue
         written.add(dest.resolve())
         cleaned += 1
-        removed = len(original) - len(result)
-        print(f"{source} -> {dest} ({removed} bytes removed)")
+        print(f"{source} -> {dest}")
+        try:
+            categories = ", ".join(inspect(original)).lower()
+        except PurgeError:
+            categories = "unknown"
+        label = "would remove" if args.dry_run else "removed"
+        print(f"  {label}: {categories or 'nothing found'}")
 
     verb = "would be cleaned" if args.dry_run else "cleaned"
     print(f"{cleaned} {verb}, {failures} failed")

@@ -17,11 +17,17 @@ pip install .
 photo-purge photo.jpg                  # writes photo_clean.jpg
 photo-purge -r holiday/ -o cleaned/    # cleans a folder tree into cleaned/
 photo-purge --in-place photo.jpg       # overwrites the original
+photo-purge --show photo.jpg           # lists what the photo reveals
+photo-purge -r --rename holiday/ -o cleaned/   # also gives copies neutral names
 photo-purge --dry-run -r holiday/      # writes nothing
 ```
 
 Existing copies are only replaced with `--force`. The exit code is 1 if any
 photo could not be cleaned.
+
+`--show` groups what it finds: owner, device, location, date and time, AI and
+origin labels, software, descriptions, camera settings and extra images. Cleaning
+always removes all of them, along with anything `--show` does not recognise.
 
 ## What is removed
 
@@ -46,7 +52,7 @@ AVIF, depth maps and portrait mattes are removed too.
   show the standard version even though the gain map is still there.
 - Settings that a video encoder wrote inside the compressed image data of HEIC and
   AVIF files are not removed.
-- File names are not changed, and anything visible in the picture stays visible.
+- File names are only changed with `--rename`, which keeps folder names. Anything visible in the picture stays visible.
 
 ## Development
 
