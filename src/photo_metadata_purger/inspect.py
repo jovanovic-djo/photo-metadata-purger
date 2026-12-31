@@ -5,9 +5,11 @@ import struct
 import zlib
 
 from .errors import PurgeError
-from .heif import _Meta, _top_level, is_heif
+from .heif import (
+    IMAGE_ITEMS, PROPERTIES, _boxes, _Meta, _select_items, _top_level, is_heif,
+)
 from .strip import (
-    EXIF_HEADER, PNG_KEEP, PNG_SIGNATURE, WEBP_KEEP, _jpeg_scan_end, _riff_chunks,
+    EXIF_HEADER, PNG_KEEP, PNG_SIGNATURE, WEBP_KEEP, _jpeg_scan_end, _riff_chunks, purge,
 )
 
 OWNER = "Owner"
@@ -76,6 +78,12 @@ PNG_KEYWORDS = {
     "parameters": ORIGIN, "prompt": ORIGIN, "workflow": ORIGIN, "dream": ORIGIN,
     "sd-metadata": ORIGIN, "invokeai_metadata": ORIGIN, "generation_data": ORIGIN,
 }
+# Structural boxes that do not hold metadata of their own.
+HEIF_BOXES = {b"ftyp", b"meta", b"mdat", b"free", b"skip"}
+HEIF_META_BOXES = {
+    b"hdlr", b"pitm", b"iinf", b"iloc", b"iref", b"iprp", b"idat", b"grpl", b"dinf",
+    b"free", b"skip",
+}
 C2PA_UUID = bytes.fromhex("d8fec3d61b0e483c92975828877ec481")
 XMP_HEADER = b"http://ns.adobe.com/xap/1.0/\x00"
 XMP_EXTENSION = b"http://ns.adobe.com/xmp/extension/\x00"
@@ -107,6 +115,21 @@ def inspect(data: bytes) -> dict:
     else:
         raise PurgeError("unsupported format")
     return {category: found[category] for category in CATEGORIES if category in found}
+
+
+def remaining(data: bytes) -> dict:
+    """Return what cleaning a photo would remove; empty if it is already clean.
+
+    Unlike inspect(), this also reports data of an unknown kind, and raises
+    PurgeError for photos that cannot be cleaned.
+    """
+    cleaned = purge(data)
+    found = inspect(data)
+    # HEIF files are always laid out afresh, so there a difference proves nothing;
+    # _inspect_heif reports unknown content itself.
+    if not found and cleaned != data and not is_heif(data):
+        return {OTHER: [("Unrecognised data", "")]}
+    return found
 
 
 # --- Containers -------------------------------------------------------------
@@ -215,28 +238,60 @@ def _inspect_webp(data, found):
 
 
 def _inspect_heif(data, found):
-    meta = _Meta(_top_level(data)[1], data)
+    payload = _top_level(data)[1]
+    meta = _Meta(payload, data)
+    try:
+        kept = _select_items(meta)
+    except PurgeError:
+        kept = set()
+    thumbnails = {ref.source for ref in meta.references if ref.type == b"thmb"}
     for item in meta.items.values():
+        for _, _, kind, _ in meta.item_properties(item.id):
+            if kind not in PROPERTIES | {b"free", b"skip"}:
+                found.add(OTHER, "Image property", _decode(kind))
+        if item.id in kept:
+            if item.type == b"jpeg" and meta.item_data(item) != meta._read_item(item.id, ()):
+                found.add(OTHER, "Metadata in an embedded JPEG")
+            continue
         if item.type == b"Exif":
             content = meta.item_data(item)
+            before = sum(map(len, found.values()))
             _exif(content[4 + int.from_bytes(content[:4], "big"):], found)
+            if sum(map(len, found.values())) == before:
+                found.add(OTHER, "EXIF data")
         elif item.type == b"mime":
             content = meta.item_data(item)
             if b"xmpmeta" in content or b"rdf:RDF" in content:
                 _xmp(content, found)
             else:
                 found.add(OTHER, "Embedded data")
-        for _, _, kind, payload in meta.item_properties(item.id):
-            if kind == b"auxC":
-                name = _decode(payload[4:].split(b"\x00")[0])
-                if "alpha" not in name and not name.endswith("auxid:1"):
-                    if "hdrgainmap" not in name:
-                        found.add(IMAGES, "Depth map, cut-out or similar", name)
-    if any(ref.type == b"thmb" for ref in meta.references):
-        found.add(IMAGES, "Thumbnail")
-    position = data.find(C2PA_UUID)
-    if position >= 0:
-        _c2pa(data[position:], found)
+        elif item.id in thumbnails:
+            found.add(IMAGES, "Thumbnail")
+        elif item.type in IMAGE_ITEMS:
+            found.add(IMAGES, "Depth map, cut-out or similar")
+        else:
+            found.add(OTHER, "Embedded data", _decode(item.type))
+
+    for kind, _ in _boxes(payload[4:]):
+        if kind not in HEIF_META_BOXES:
+            found.add(OTHER, "HEIF section", _decode(kind))
+    pos = 0
+    while pos < len(data):
+        size, kind = int.from_bytes(data[pos:pos + 4], "big"), data[pos + 4:pos + 8]
+        content = pos + 8
+        if size == 1:
+            size = int.from_bytes(data[pos + 8:pos + 16], "big")
+            content = pos + 16
+        elif size == 0:
+            size = len(data) - pos
+        if size < content - pos or pos + size > len(data):
+            found.add(OTHER, "Data after the image", f"{len(data) - pos} bytes")
+            break
+        if kind == b"uuid" and data[content:content + 16] == C2PA_UUID:
+            _c2pa(data[content:pos + size], found)
+        elif kind not in HEIF_BOXES:
+            found.add(OTHER, "HEIF section", _decode(kind))
+        pos += size
 
 
 # --- Metadata formats -------------------------------------------------------

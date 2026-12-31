@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 from .errors import PurgeError
-from .inspect import inspect
+from .inspect import inspect, remaining
 from .strip import purge
 
 SUFFIX = "_clean"
@@ -39,22 +39,27 @@ def build_parser() -> argparse.ArgumentParser:
         "--rename", action="store_true",
         help="give copies neutral names (photo_0001.jpg), as names can reveal dates",
     )
-    parser.add_argument(
+    report = parser.add_mutually_exclusive_group()
+    report.add_argument(
         "--show", action="store_true", help="list the metadata found and write nothing"
+    )
+    report.add_argument(
+        "--check", action="store_true",
+        help="write nothing, and exit with 1 if any photo still has metadata",
     )
     parser.add_argument("-n", "--dry-run", action="store_true", help="write nothing")
     return parser
 
 
-def find_photos(folder: Path, recursive: bool, output_dir):
-    """Yield photos in a folder, skipping copies made by earlier runs."""
+def find_photos(folder: Path, recursive: bool, output_dir, include_copies=False):
+    """Yield photos in a folder, by default skipping copies made by earlier runs."""
     excluded = output_dir.resolve() if output_dir else None
     if excluded == folder.resolve():
         excluded = None
     for path in sorted(folder.rglob("*") if recursive else folder.glob("*")):
         if path.suffix.lower() not in SUPPORTED | UNSUPPORTED or not path.is_file():
             continue
-        if path.stem.endswith(SUFFIX):
+        if path.stem.endswith(SUFFIX) and not include_copies:
             continue
         if excluded and excluded in path.resolve().parents:
             continue
@@ -97,6 +102,9 @@ def show(source: Path) -> None:
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    read_only = args.show or args.check
+    if read_only and (args.in_place or args.output_dir or args.rename):
+        parser.error("--show and --check do not clean photos; remove the output options")
     if args.rename and args.in_place:
         parser.error("--rename cannot be used with --in-place")
     for stream in (sys.stdout, sys.stderr):
@@ -112,7 +120,7 @@ def main(argv=None) -> int:
     jobs = []  # (source, path relative to the output folder)
     for path in args.paths:
         if path.is_dir():
-            for photo in find_photos(path, args.recursive, args.output_dir):
+            for photo in find_photos(path, args.recursive, args.output_dir, read_only):
                 jobs.append((photo, photo.relative_to(path)))
         elif path.is_file():
             jobs.append((path, Path(path.name)))
@@ -126,6 +134,20 @@ def main(argv=None) -> int:
             except (PurgeError, OSError) as exc:
                 fail(source, exc)
         return 1 if failures else 0
+
+    if args.check:
+        flagged = 0
+        for source, _ in jobs:
+            try:
+                found = remaining(source.read_bytes())
+            except (PurgeError, OSError) as exc:
+                fail(source, exc)
+                continue
+            if found:
+                flagged += 1
+                print(f"{source}: has metadata ({', '.join(found).lower()})")
+        print(f"{len(jobs)} checked, {flagged} with metadata, {failures} failed")
+        return 1 if flagged or failures else 0
 
     sources = {source.resolve() for source, _ in jobs}
     written = set()
