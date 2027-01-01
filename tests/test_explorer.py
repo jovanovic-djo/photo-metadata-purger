@@ -76,8 +76,8 @@ def test_menu_options_take_no_photos(photo):
     for option in ("--install-menu", "--remove-menu"):
         with pytest.raises(SystemExit):
             main([option, str(photo)])
-    with pytest.raises(SystemExit):
-        main([])
+        with pytest.raises(SystemExit):
+            main([option, "--show"])
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="other systems only")

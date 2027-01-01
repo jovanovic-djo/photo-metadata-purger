@@ -5,6 +5,7 @@ import os
 import shutil
 import sys
 import tempfile
+from importlib import metadata
 from pathlib import Path
 
 from .errors import PurgeError
@@ -23,38 +24,93 @@ UNSUPPORTED = {
 }
 
 
+DESCRIPTION = """\
+Remove metadata from photos without losing image quality.
+
+Removes location, dates, camera and owner details, AI and origin labels,
+comments, thumbnails and anything else that is not needed to show the photo.
+Works with JPEG, PNG, WebP, HEIC and AVIF."""
+
+EPILOG = """\
+examples:
+  photo-purge photo.jpg                     make a clean copy, photo_clean.jpg
+  photo-purge -r holiday -o cleaned         clean a folder and its subfolders
+  photo-purge -r --rename holiday -o out    also give the copies neutral names
+  photo-purge --in-place photo.jpg          replace the original
+  photo-purge --show photo.jpg              see what a photo reveals
+  photo-purge --check -r holiday            fail if any photo has metadata
+
+exit codes:
+  0  everything worked
+  1  a photo could not be cleaned or read, or --check found metadata
+  2  the command was not understood
+
+Originals are never changed unless you use --in-place."""
+
+
+def get_version() -> str:
+    try:
+        return metadata.version("photo-metadata-purger")
+    except metadata.PackageNotFoundError:
+        return "(not installed)"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="photo-purge",
-        description="Losslessly remove metadata (EXIF, GPS, XMP, comments, thumbnails) "
-        "from JPEG, PNG, WebP, HEIC and AVIF photos.",
+        usage="photo-purge [options] PHOTO_OR_FOLDER ...",
+        description=DESCRIPTION,
+        epilog=EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        add_help=False,
     )
-    parser.add_argument("paths", nargs="*", type=Path, help="photos or folders")
-    where = parser.add_mutually_exclusive_group()
-    where.add_argument("-o", "--output-dir", type=Path, help="write cleaned copies here")
-    where.add_argument("--in-place", action="store_true", help="overwrite the originals")
-    parser.add_argument("-r", "--recursive", action="store_true", help="include subfolders")
-    parser.add_argument("-f", "--force", action="store_true", help="replace existing copies")
-    parser.add_argument(
+    parser.add_argument("paths", nargs="*", type=Path, help=argparse.SUPPRESS)
+
+    cleaning = parser.add_argument_group("cleaning")
+    where = cleaning.add_mutually_exclusive_group()
+    where.add_argument(
+        "-o", "--output-dir", type=Path, metavar="FOLDER",
+        help="put clean copies in this folder (default: next to each original)",
+    )
+    where.add_argument(
+        "--in-place", action="store_true", help="overwrite the originals; cannot be undone"
+    )
+    cleaning.add_argument(
         "--rename", action="store_true",
-        help="give copies neutral names (photo_0001.jpg), as names can reveal dates",
+        help="name copies photo_0001.jpg and so on, as names can reveal dates",
     )
-    report = parser.add_mutually_exclusive_group()
-    report.add_argument(
-        "--show", action="store_true", help="list the metadata found and write nothing"
+    cleaning.add_argument(
+        "-f", "--force", action="store_true", help="replace clean copies that already exist"
     )
+    cleaning.add_argument(
+        "-n", "--dry-run", action="store_true", help="say what would happen, write nothing"
+    )
+
+    looking = parser.add_argument_group("looking without changing anything")
+    report = looking.add_mutually_exclusive_group()
+    report.add_argument("--show", action="store_true", help="list the metadata in each photo")
     report.add_argument(
         "--check", action="store_true",
-        help="write nothing, and exit with 1 if any photo still has metadata",
+        help="list photos that still have metadata, and exit with 1 if there are any",
     )
-    report.add_argument(
+
+    menu_group = parser.add_argument_group("Windows right-click menu (optional)")
+    menu = menu_group.add_mutually_exclusive_group()
+    menu.add_argument(
         "--install-menu", action="store_true",
-        help='add "Remove metadata" to the Windows right-click menu',
+        help='add "Remove metadata" to the menu for photos and folders',
     )
-    report.add_argument(
-        "--remove-menu", action="store_true", help="remove the right-click menu entry"
+    menu.add_argument("--remove-menu", action="store_true", help="take it away again")
+
+    general = parser.add_argument_group("general")
+    general.add_argument(
+        "-r", "--recursive", action="store_true", help="include subfolders of folders"
     )
-    parser.add_argument("-n", "--dry-run", action="store_true", help="write nothing")
+    general.add_argument("-h", "--help", action="help", help="show this help")
+    general.add_argument(
+        "--version", action="version", version=f"photo-purge {get_version()}",
+        help="show the version",
+    )
     return parser
 
 
@@ -129,10 +185,13 @@ def change_menu(install: bool) -> int:
 
 def main(argv=None) -> int:
     parser = build_parser()
+    if not (sys.argv[1:] if argv is None else argv):
+        parser.print_help()
+        return 2
     args = parser.parse_args(argv)
     if args.install_menu or args.remove_menu:
-        if args.paths:
-            parser.error("--install-menu and --remove-menu do not take photos")
+        if args.paths or args.show or args.check:
+            parser.error("use --install-menu and --remove-menu on their own")
         return change_menu(args.install_menu)
     if not args.paths:
         parser.error("name at least one photo or folder")

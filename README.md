@@ -13,6 +13,8 @@ pip install .
 
 ## Usage
 
+Run `photo-purge --help` for every option, with examples.
+
 ```
 photo-purge photo.jpg                  # writes photo_clean.jpg
 photo-purge -r holiday/ -o cleaned/    # cleans a folder tree into cleaned/
