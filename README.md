@@ -26,6 +26,24 @@ photo-purge --dry-run -r holiday/      # writes nothing
 Existing copies are only replaced with `--force`. The exit code is 1 if any
 photo could not be cleaned.
 
+### Windows right-click menu (optional)
+
+Installing the tool does not change the right-click menu. To turn the entry on or
+off for your Windows account:
+
+```
+photo-purge --install-menu
+photo-purge --remove-menu
+```
+
+Right-click a photo or folder and choose **Remove metadata**. On Windows 11 it is
+under **Show more options**. Cleaned copies appear next to the originals, and a
+message is shown only if something could not be cleaned. In a folder, only the
+photos directly inside it are cleaned.
+
+Run `--install-menu` again if you move the installation, and `--remove-menu`
+before uninstalling.
+
 `--show` groups what it finds: owner, device, location, date and time, AI and
 origin labels, software, descriptions, camera settings and extra images. Cleaning
 always removes all of them, along with anything `--show` does not recognise.
