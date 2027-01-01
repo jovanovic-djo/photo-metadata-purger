@@ -18,6 +18,7 @@ photo-purge photo.jpg                  # writes photo_clean.jpg
 photo-purge -r holiday/ -o cleaned/    # cleans a folder tree into cleaned/
 photo-purge --in-place photo.jpg       # overwrites the original
 photo-purge --show photo.jpg           # lists what the photo reveals
+photo-purge --check -r holiday/        # fails if any photo still has metadata
 photo-purge -r --rename holiday/ -o cleaned/   # also gives copies neutral names
 photo-purge --dry-run -r holiday/      # writes nothing
 ```
@@ -28,6 +29,9 @@ photo could not be cleaned.
 `--show` groups what it finds: owner, device, location, date and time, AI and
 origin labels, software, descriptions, camera settings and extra images. Cleaning
 always removes all of them, along with anything `--show` does not recognise.
+
+`--check` is meant for scripts and CI. It exits with 1 if cleaning would remove
+anything, or if a photo cannot be read or is in an unsupported format.
 
 ## What is removed
 
