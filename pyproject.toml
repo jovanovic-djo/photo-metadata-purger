@@ -17,6 +17,9 @@ dev = ["pytest>=7", "Pillow>=11.3", "pillow-heif>=1.0"]
 [project.scripts]
 photo-purge = "photo_metadata_purger.cli:main"
 
+[project.gui-scripts]
+photo-purge-menu = "photo_metadata_purger.explorer:menu_main"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 

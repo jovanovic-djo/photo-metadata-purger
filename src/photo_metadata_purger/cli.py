@@ -29,7 +29,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Losslessly remove metadata (EXIF, GPS, XMP, comments, thumbnails) "
         "from JPEG, PNG, WebP, HEIC and AVIF photos.",
     )
-    parser.add_argument("paths", nargs="+", type=Path, help="photos or folders")
+    parser.add_argument("paths", nargs="*", type=Path, help="photos or folders")
     where = parser.add_mutually_exclusive_group()
     where.add_argument("-o", "--output-dir", type=Path, help="write cleaned copies here")
     where.add_argument("--in-place", action="store_true", help="overwrite the originals")
@@ -46,6 +46,13 @@ def build_parser() -> argparse.ArgumentParser:
     report.add_argument(
         "--check", action="store_true",
         help="write nothing, and exit with 1 if any photo still has metadata",
+    )
+    report.add_argument(
+        "--install-menu", action="store_true",
+        help='add "Remove metadata" to the Windows right-click menu',
+    )
+    report.add_argument(
+        "--remove-menu", action="store_true", help="remove the right-click menu entry"
     )
     parser.add_argument("-n", "--dry-run", action="store_true", help="write nothing")
     return parser
@@ -99,9 +106,36 @@ def show(source: Path) -> None:
             print(f"    {label}: {value}" if value else f"    {label}")
 
 
+def change_menu(install: bool) -> int:
+    if sys.platform != "win32":
+        print("error: the right-click menu entry is for Windows only", file=sys.stderr)
+        return 1
+    from . import explorer
+
+    try:
+        if install:
+            explorer.install(explorer.find_launcher())
+            print('Added "Remove metadata" to the right-click menu for photos and folders.')
+            print('On Windows 11, look under "Show more options".')
+        elif explorer.remove():
+            print("Removed the right-click menu entry.")
+        else:
+            print("There was no right-click menu entry to remove.")
+    except OSError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv=None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.install_menu or args.remove_menu:
+        if args.paths:
+            parser.error("--install-menu and --remove-menu do not take photos")
+        return change_menu(args.install_menu)
+    if not args.paths:
+        parser.error("name at least one photo or folder")
     read_only = args.show or args.check
     if read_only and (args.in_place or args.output_dir or args.rename):
         parser.error("--show and --check do not clean photos; remove the output options")
