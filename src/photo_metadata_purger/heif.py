@@ -6,7 +6,7 @@ items needed to display its images. Compressed image data is copied unchanged.
 """
 
 import struct
-from collections import namedtuple
+from collections import defaultdict, namedtuple
 
 from .errors import PurgeError
 
@@ -38,7 +38,10 @@ KEPT_AUXILIARY = {
     b"urn:com:apple:photo:2020:aux:hdrgainmap",
 }
 
-Item = namedtuple("Item", "id type hidden")
+# Damaged or malicious files can claim far more data than they hold.
+MAX_EXPANSION = 4
+
+Item = namedtuple("Item", "id type hidden name")
 Reference = namedtuple("Reference", "type source targets")
 Location = namedtuple("Location", "method extents")
 
@@ -115,24 +118,36 @@ def purge_heif(data: bytes) -> bytes:
     )
 
 
-def _top_level(data: bytes):
-    found = {}
+def _top_boxes(data: bytes):
+    """Yield (type, offset of the payload, payload) for each outermost box.
+
+    Trailing data that is not a box comes last, with None as its type.
+    """
     reader = _Reader(data)
-    while len(data) - reader.pos >= 8:
+    while reader.pos < len(data):
         start = reader.pos
+        if len(data) - start < 8:
+            yield None, start, data[start:]
+            return
         size, kind = reader.uint(4), reader.take(4)
         if size == 1:
             size = reader.uint(8)
         elif size == 0:
             size = len(data) - start
         header = reader.pos - start
-        if kind in (b"moov", b"moof"):
-            raise PurgeError("HEIF/AVIF image sequences (animations) are not supported")
         if size < header or start + size > len(data):
             if kind in (b"ftyp", b"meta", b"mdat"):
                 raise PurgeError("malformed or truncated HEIF")
-            break  # trailing data that is not a box
-        payload = reader.take(size - header)
+            yield None, start, data[start:]
+            return
+        yield kind, reader.pos, reader.take(size - header)
+
+
+def _top_level(data: bytes):
+    found = {}
+    for kind, _, payload in _top_boxes(data):
+        if kind in (b"moov", b"moof"):
+            raise PurgeError("HEIF/AVIF image sequences (animations) are not supported")
         if kind in (b"ftyp", b"meta"):
             if kind in found:
                 raise PurgeError(f"HEIF has more than one {kind.decode()} box")
@@ -152,9 +167,12 @@ class _Meta:
         self.items = {}
         self.locations = {}
         self.references = []
+        self.references_from = defaultdict(list)
         self.properties = []
         self.associations = {}
         self.groups = []
+        self.contents = {}
+        self.allowance = MAX_EXPANSION * len(file)
         reader = _Reader(payload)
         reader.full_box()
         parsers = {
@@ -195,7 +213,8 @@ class _Meta:
                 raise PurgeError("protected HEIF images are not supported")
             if item_id in self.items:
                 raise PurgeError("HEIF has duplicate item IDs")
-            self.items[item_id] = Item(item_id, item_type, bool(flags & 1))
+            name = entry.rest().split(b"\x00")[0]
+            self.items[item_id] = Item(item_id, item_type, bool(flags & 1), name)
 
     def _iloc(self, reader):
         version, _ = reader.full_box()
@@ -211,7 +230,10 @@ class _Meta:
                 method = None  # stored in another file
             base = reader.uint(base_size)
             extents = []
-            for _ in range(reader.uint(2)):
+            count = reader.uint(2)
+            if count > 1 and not (index_size or offset_size or length_size):
+                raise PurgeError("malformed HEIF item location")
+            for _ in range(count):
                 index = reader.uint(index_size)
                 offset = base + reader.uint(offset_size)
                 extents.append((index, offset, reader.uint(length_size)))
@@ -224,7 +246,9 @@ class _Meta:
             entry = _Reader(box)
             source = entry.uint(id_size)
             targets = [entry.uint(id_size) for _ in range(entry.uint(2))]
-            self.references.append(Reference(kind, source, targets))
+            reference = Reference(kind, source, targets)
+            self.references.append(reference)
+            self.references_from[source].append(reference)
 
     def _iprp(self, reader):
         for kind, box in _boxes(reader.rest()):
@@ -280,15 +304,22 @@ class _Meta:
             raise PurgeError("malformed HEIF item location")
         if location.method not in (0, 1, 2):
             raise PurgeError("HEIF images stored in other files are not supported")
+        # Items may share their data, which is then read only once.
+        owner = item_id if location.method == 2 else None
+        key = (owner, location.method, *location.extents)
+        if key not in self.contents:
+            self.contents[key] = self._read_extents(item_id, location, parents)
+        return self.contents[key]
+
+    def _read_extents(self, item_id: int, location: Location, parents: tuple) -> bytes:
+        targets = []
+        if location.method == 2:
+            for ref in self.references_from[item_id]:
+                if ref.type == b"iloc":
+                    targets.extend(ref.targets)
         parts = []
-        total = 0
         for index, offset, length in location.extents:
             if location.method == 2:
-                targets = [
-                    target for ref in self.references
-                    if ref.type == b"iloc" and ref.source == item_id
-                    for target in ref.targets
-                ]
                 position = max(index, 1) - 1
                 if position >= len(targets):
                     raise PurgeError("malformed HEIF item location")
@@ -298,8 +329,8 @@ class _Meta:
             end = offset + length if length else len(store)
             if offset > end or end > len(store):
                 raise PurgeError("malformed or truncated HEIF")
-            total += end - offset
-            if total > len(self.file):  # overlapping extents could exhaust memory
+            self.allowance -= end - offset
+            if self.allowance < 0:  # overlapping items could exhaust memory
                 raise PurgeError("malformed HEIF item location")
             parts.append(store[offset:end])
         return b"".join(parts)
@@ -324,29 +355,29 @@ def _select_items(meta: _Meta) -> set:
         item.id for item in meta.items.values()
         if item.type in IMAGE_ITEMS and not item.hidden and item.id not in secondary
     ]
+    # Transparency and HDR gain maps are kept along with the image they belong to.
+    extras = defaultdict(list)
+    for ref in meta.references:
+        if ref.source not in meta.items:
+            continue
+        if ref.type == b"auxl" and auxiliary.get(ref.source) in KEPT_AUXILIARY:
+            for target in ref.targets:
+                extras[target].append(ref.source)
+        elif ref.type == b"dimg" and meta.items[ref.source].type == b"tmap" and ref.targets:
+            extras[ref.targets[0]].append(ref.source)
+
     kept = set()
     while pending:
-        while pending:
-            item_id = pending.pop()
-            if item_id in kept:
-                continue
-            if item_id not in meta.items or meta.items[item_id].type not in IMAGE_ITEMS:
-                raise PurgeError("unsupported HEIF image type")
-            kept.add(item_id)
-            for ref in meta.references:
-                if ref.source == item_id and ref.type in DEPENDENCIES:
-                    pending.extend(ref.targets)
-        # Add transparency and HDR gain maps belonging to the images kept so far.
-        for ref in meta.references:
-            if ref.source in kept or ref.source not in meta.items:
-                continue
-            if ref.type == b"auxl":
-                wanted = auxiliary.get(ref.source) in KEPT_AUXILIARY
-                if wanted and kept.intersection(ref.targets):
-                    pending.append(ref.source)
-            elif ref.type == b"dimg" and meta.items[ref.source].type == b"tmap":
-                if ref.targets and ref.targets[0] in kept:
-                    pending.append(ref.source)
+        item_id = pending.pop()
+        if item_id in kept:
+            continue
+        if item_id not in meta.items or meta.items[item_id].type not in IMAGE_ITEMS:
+            raise PurgeError("unsupported HEIF image type")
+        kept.add(item_id)
+        for ref in meta.references_from[item_id]:
+            if ref.type in DEPENDENCIES:
+                pending.extend(ref.targets)
+        pending.extend(extras[item_id])
     return kept
 
 

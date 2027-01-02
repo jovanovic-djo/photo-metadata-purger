@@ -2,14 +2,12 @@ import io
 import random
 import struct
 
-import pillow_heif
 import pytest
+from helpers import FORMATS, jpeg_segment
 from PIL import Image, PngImagePlugin
 
 from photo_metadata_purger import PurgeError, inspect, purge
 from photo_metadata_purger.cli import main
-
-pillow_heif.register_heif_opener()
 
 XMP = (
     b"<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF><rdf:Description xmp:CreateDate='2026-01-02'"
@@ -17,7 +15,6 @@ XMP = (
     b"trainedAlgorithmicMedia'><dc:creator><rdf:Seq><rdf:li>Jane Doe</rdf:li></rdf:Seq>"
     b"</dc:creator><photoshop:City>Paris</photoshop:City></rdf:Description></rdf:RDF></x:xmpmeta>"
 )
-FORMATS = ["JPEG", "PNG", "WEBP", "HEIF", "AVIF"]
 
 
 def make(fmt, **options):
@@ -65,13 +62,10 @@ def test_nothing_is_found_after_cleaning(fmt):
 
 
 def test_jpeg_iptc_credentials_and_trailing_data():
-    def segment(marker, payload):
-        return bytes([0xFF, marker]) + struct.pack(">H", len(payload) + 2) + payload
-
     iptc = b"\x1c\x02\x50\x00\x04Jane\x1c\x02\x5a\x00\x05Paris"
     photoshop = b"Photoshop 3.0\x008BIM\x04\x04\x00\x00" + struct.pack(">I", len(iptc)) + iptc
     data = purge(make("JPEG"))
-    data = data[:2] + segment(0xED, photoshop) + segment(0xEB, b"JP..jumbc2pa") + data[2:]
+    data = data[:2] + jpeg_segment(0xED, photoshop) + jpeg_segment(0xEB, b"JP..jumbc2pa") + data[2:]
     assert inspect(data + b"video") == {
         "Owner": [("By-line", "Jane")],
         "Location": [("City", "Paris")],

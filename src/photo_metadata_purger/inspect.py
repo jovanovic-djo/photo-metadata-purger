@@ -6,10 +6,11 @@ import zlib
 
 from .errors import PurgeError
 from .heif import (
-    IMAGE_ITEMS, PROPERTIES, _boxes, _Meta, _select_items, _top_level, is_heif,
+    IMAGE_ITEMS, PROPERTIES, _boxes, _Meta, _select_items, _top_boxes, _top_level, is_heif,
 )
 from .strip import (
-    EXIF_HEADER, PNG_KEEP, PNG_SIGNATURE, WEBP_KEEP, _jpeg_scan_end, _riff_chunks, purge,
+    EXIF_HEADER, PNG_KEEP, WEBP_KEEP, _jpeg_segments, _png_chunks, _riff_chunks, _tiff,
+    image_format, purge,
 )
 
 OWNER = "Owner"
@@ -84,37 +85,52 @@ HEIF_META_BOXES = {
     b"hdlr", b"pitm", b"iinf", b"iloc", b"iref", b"iprp", b"idat", b"grpl", b"dinf",
     b"free", b"skip",
 }
+# Standard item names written by encoders. Any other name is free text.
+HEIF_NAMES = {
+    b"", b"Color", b"Alpha", b"GMap", b"SampleTransform", b"Derived image", b"HEVC Image",
+    b"L-HEVC Image", b"AVC Image", b"Exif", b"Exif data", b"XMP",
+}
 C2PA_UUID = bytes.fromhex("d8fec3d61b0e483c92975828877ec481")
 XMP_HEADER = b"http://ns.adobe.com/xap/1.0/\x00"
 XMP_EXTENSION = b"http://ns.adobe.com/xmp/extension/\x00"
 MAX_TEXT = 1 << 20
+MAX_UNPACKED = 8 << 20  # compressed text read per photo
+MAX_MARKUP = 20_000  # of an XMP value, including its tags
+MAX_VALUE = 1000  # only the start of a value is shown
 
 
-class _Findings(dict):
+def printable(text: str) -> str:
+    """Replace control characters, which could otherwise act on the terminal."""
+    return "".join(c if c.isprintable() else " " for c in text)
+
+
+class _Findings:
+    def __init__(self):
+        self.categories = {}
+        self.allowance = MAX_UNPACKED
+
     def add(self, category: str, label: str, value="") -> None:
-        # Values come from the file: keep control characters off the terminal.
-        text = "".join(c if c.isprintable() else " " for c in str(value))
-        text = " ".join(text.split())
+        text = " ".join(printable(str(value)[:MAX_VALUE]).split())
         entry = (label, text if len(text) <= 100 else text[:97] + "...")
-        entries = self.setdefault(category, [])
-        if entry not in entries:
-            entries.append(entry)
+        self.categories.setdefault(category, {})[entry] = None  # an ordered set
+
+    def count(self) -> int:
+        return sum(map(len, self.categories.values()))
+
+    def result(self) -> dict:
+        found = self.categories
+        return {category: list(found[category]) for category in CATEGORIES if category in found}
 
 
 def inspect(data: bytes) -> dict:
     """Return {category: [(label, value), ...]} for a photo's known metadata."""
+    readers = {
+        "JPEG": _inspect_jpeg, "PNG": _inspect_png, "WebP": _inspect_webp,
+        "HEIF": _inspect_heif,
+    }
     found = _Findings()
-    if data.startswith(b"\xff\xd8\xff"):
-        _inspect_jpeg(data, found)
-    elif data.startswith(PNG_SIGNATURE):
-        _inspect_png(data, found)
-    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
-        _inspect_webp(data, found)
-    elif is_heif(data):
-        _inspect_heif(data, found)
-    else:
-        raise PurgeError("unsupported format")
-    return {category: found[category] for category in CATEGORIES if category in found}
+    readers[image_format(data)](data, found)
+    return found.result()
 
 
 def remaining(data: bytes) -> dict:
@@ -136,20 +152,11 @@ def remaining(data: bytes) -> dict:
 
 
 def _inspect_jpeg(data, found):
-    pos = 2
     extension = b""
-    while pos + 4 <= len(data) and data[pos] == 0xFF:
-        marker = data[pos + 1]
-        if marker == 0xFF:
-            pos += 1
-            continue
+    for marker, payload, following in _jpeg_segments(data):
         if marker == 0xD9:
-            break
-        end = pos + 2 + int.from_bytes(data[pos + 2:pos + 4], "big")
-        payload = data[pos + 4:end]
-        pos = max(end, pos + 4)
-        if marker == 0xDA:
-            pos = _jpeg_scan_end(data, pos)
+            if following:
+                found.add(OTHER, "Data after the image", f"{len(following)} bytes")
         elif marker == 0xE1 and payload.startswith(EXIF_HEADER):
             _exif(payload, found)
         elif marker == 0xE1 and payload.startswith(XMP_HEADER):
@@ -175,18 +182,12 @@ def _inspect_jpeg(data, found):
             found.add(OTHER, f"Application data (APP{marker - 0xE0})")
     if extension:
         _xmp(extension, found)
-    if len(data) > pos + 2 and data[pos:pos + 2] == b"\xff\xd9":
-        found.add(OTHER, "Data after the image", f"{len(data) - pos - 2} bytes")
 
 
 def _inspect_png(data, found):
-    pos = len(PNG_SIGNATURE)
-    while pos + 12 <= len(data):
-        length, kind = struct.unpack_from(">I4s", data, pos)
-        payload = data[pos + 8:pos + 8 + length]
-        pos += 12 + length
-        if kind == b"IEND":
-            break
+    end = 0
+    for kind, start, end in _png_chunks(data):
+        payload = data[start + 8:end - 4]
         if kind == b"eXIf":
             _exif(payload, found)
         elif kind in (b"tEXt", b"zTXt", b"iTXt"):
@@ -198,8 +199,8 @@ def _inspect_png(data, found):
             _c2pa(payload, found)
         elif kind not in PNG_KEEP:
             found.add(OTHER, "PNG section", _decode(kind))
-    if pos < len(data):
-        found.add(OTHER, "Data after the image", f"{len(data) - pos} bytes")
+    if end < len(data):
+        found.add(OTHER, "Data after the image", f"{len(data) - end} bytes")
 
 
 def _png_text(kind, payload, found):
@@ -211,10 +212,12 @@ def _png_text(kind, payload, found):
         compressed = rest[:1] == b"\x01"
         rest = rest[2:].split(b"\x00", 2)[-1]
     if compressed:
-        try:
-            rest = zlib.decompressobj().decompress(rest, MAX_TEXT)
+        limit = min(MAX_TEXT, found.allowance)
+        try:  # a limit of 0 would mean "no limit"
+            rest = zlib.decompressobj().decompress(rest, limit) if limit else b""
         except zlib.error:
             rest = b""
+        found.allowance -= len(rest)
     name = _decode(keyword)
     if name == "XML:com.adobe.xmp":
         _xmp(rest, found)
@@ -244,8 +247,11 @@ def _inspect_heif(data, found):
         kept = _select_items(meta)
     except PurgeError:
         kept = set()
+    parsed = set()  # items can share the same content
     thumbnails = {ref.source for ref in meta.references if ref.type == b"thmb"}
     for item in meta.items.values():
+        if item.name not in HEIF_NAMES:
+            found.add(OTHER, "Image name", _decode(item.name))
         for _, _, kind, _ in meta.item_properties(item.id):
             if kind not in PROPERTIES | {b"free", b"skip"}:
                 found.add(OTHER, "Image property", _decode(kind))
@@ -253,14 +259,16 @@ def _inspect_heif(data, found):
             if item.type == b"jpeg" and meta.item_data(item) != meta._read_item(item.id, ()):
                 found.add(OTHER, "Metadata in an embedded JPEG")
             continue
+        content = meta.item_data(item) if item.type in (b"Exif", b"mime") else None
+        if content is not None and content in parsed:
+            continue
+        parsed.add(content)
         if item.type == b"Exif":
-            content = meta.item_data(item)
-            before = sum(map(len, found.values()))
+            before = found.count()
             _exif(content[4 + int.from_bytes(content[:4], "big"):], found)
-            if sum(map(len, found.values())) == before:
+            if found.count() == before:
                 found.add(OTHER, "EXIF data")
         elif item.type == b"mime":
-            content = meta.item_data(item)
             if b"xmpmeta" in content or b"rdf:RDF" in content:
                 _xmp(content, found)
             else:
@@ -272,26 +280,37 @@ def _inspect_heif(data, found):
         else:
             found.add(OTHER, "Embedded data", _decode(item.type))
 
-    for kind, _ in _boxes(payload[4:]):
+    for kind, content in _boxes(payload[4:]):
         if kind not in HEIF_META_BOXES:
             found.add(OTHER, "HEIF section", _decode(kind))
-    pos = 0
-    while pos < len(data):
-        size, kind = int.from_bytes(data[pos:pos + 4], "big"), data[pos + 4:pos + 8]
-        content = pos + 8
-        if size == 1:
-            size = int.from_bytes(data[pos + 8:pos + 16], "big")
-            content = pos + 16
-        elif size == 0:
-            size = len(data) - pos
-        if size < content - pos or pos + size > len(data):
-            found.add(OTHER, "Data after the image", f"{len(data) - pos} bytes")
-            break
-        if kind == b"uuid" and data[content:content + 16] == C2PA_UUID:
-            _c2pa(data[content:pos + size], found)
+        elif kind in (b"free", b"skip") and any(content):
+            found.add(OTHER, "Data in unused space")
+    for kind, start, content in _top_boxes(data):
+        if kind is None:
+            found.add(OTHER, "Data after the image", f"{len(content)} bytes")
+        elif kind == b"uuid" and content.startswith(C2PA_UUID):
+            _c2pa(content, found)
         elif kind not in HEIF_BOXES:
             found.add(OTHER, "HEIF section", _decode(kind))
-        pos += size
+        elif kind in (b"free", b"skip") and any(content):
+            found.add(OTHER, "Data in unused space")
+        elif kind == b"mdat" and _has_unused_data(meta, start, content):
+            found.add(OTHER, "Data in unused space")
+
+
+def _has_unused_data(meta, start: int, content: bytes) -> bool:
+    """Return whether an "mdat" box holds data that belongs to no item."""
+    used = sorted(
+        (offset, offset + length if length else len(meta.file))
+        for location in meta.locations.values() if location.method == 0
+        for _, offset, length in location.extents
+    )
+    pos = start
+    for begin, end in [*used, (start + len(content),) * 2]:
+        if any(content[pos - start:max(begin, pos) - start]):
+            return True
+        pos = max(pos, end)
+    return False
 
 
 # --- Metadata formats -------------------------------------------------------
@@ -308,9 +327,7 @@ def _c2pa(data, found):
 
 
 def _exif(data, found):
-    if data.startswith(EXIF_HEADER):
-        data = data[len(EXIF_HEADER):]
-    order = {b"II": "<", b"MM": ">"}.get(data[:2])
+    order, data = _tiff(data)
     if order is None:
         return
     try:
@@ -341,7 +358,7 @@ def _exif(data, found):
             _gps(_read_ifd(data, order, main[0x8825][0])[0], found)
         if following and 0x0201 in _read_ifd(data, order, following)[0]:
             found.add(IMAGES, "Thumbnail")
-    except (struct.error, IndexError, TypeError, ValueError):
+    except (struct.error, AttributeError, IndexError, TypeError, ValueError):
         found.add(OTHER, "Damaged EXIF data")
 
 
@@ -349,6 +366,7 @@ def _read_ifd(data, order, offset):
     """Return ({tag: value}, offset of the next directory)."""
     (count,) = struct.unpack_from(order + "H", data, offset)
     values = {}
+    total = 0
     for i in range(count):
         entry = offset + 2 + i * 12
         tag, kind, length = struct.unpack_from(order + "HHI", data, entry)
@@ -356,9 +374,10 @@ def _read_ifd(data, order, offset):
         start = entry + 8
         if size > 4:
             (start,) = struct.unpack_from(order + "I", data, start)
+            total += size
+        if start + size > len(data) or total > len(data):  # outside, or overlapping
+            raise struct.error("malformed EXIF value")
         raw = data[start:start + size]
-        if len(raw) < size:
-            raise struct.error("value outside the EXIF block")
         if kind in (3, 4, 9):
             values[tag] = struct.unpack(f"{order}{length}{ {3: 'H', 4: 'I', 9: 'i'}[kind] }", raw)
         elif kind in (5, 10):
@@ -399,7 +418,9 @@ def _xmp(data, found):
             if match.group().startswith("<"):
                 start = text.find(">", match.end() - 1) + 1
                 end = text.find(f":{name}>", start)
-                value = re.sub(r"<[^>]*>", " ", text[start:end]) if end > start > 0 else ""
+                value = ""
+                if end > start > 0:
+                    value = re.sub(r"<[^<>]*>", " ", text[start:min(end, start + MAX_MARKUP)])
                 value = value.split("</")[0]
             else:
                 quoted = re.match(r"\s*([\"'])([^\"']*)", text[match.end():match.end() + 2000])

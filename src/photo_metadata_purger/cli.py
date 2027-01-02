@@ -11,7 +11,7 @@ from importlib import metadata
 from pathlib import Path
 
 from .errors import PurgeError
-from .inspect import inspect, remaining
+from .inspect import inspect, printable, remaining
 from .strip import purge
 
 SUFFIX = "_clean"
@@ -242,7 +242,8 @@ def run_all(function, items: list, count: int):
 
 
 def show(source: Path, found: dict) -> None:
-    print(source if found else f"{source}: no metadata found")
+    name = printable(str(source))
+    print(name if found else f"{name}: no metadata found")
     for category, entries in found.items():
         print(f"  {category}")
         for label, value in entries:
@@ -295,7 +296,15 @@ def main(argv=None) -> int:
     def fail(path, reason):
         nonlocal failures
         failures += 1
-        print(f"error: {path}: {reason}", file=sys.stderr)
+        print(printable(f"error: {path}: {reason}"), file=sys.stderr)
+
+    def results(function, items):
+        """Yield (item, result) for each item that works, and report the others."""
+        for item, result, error in run_all(function, items, args.jobs):
+            if error:
+                fail(item[0], error)
+            else:
+                yield item, result
 
     jobs = []  # (source, path relative to the output folder)
     for path in args.paths:
@@ -307,25 +316,17 @@ def main(argv=None) -> int:
         else:
             fail(path, "not found")
 
-    photos = [source for source, _ in jobs]
     if args.show:
-        results = run_all(lambda path: inspect(path.read_bytes()), photos, args.jobs)
-        for source, found, error in results:
-            if error:
-                fail(source, error)
-            else:
-                show(source, found)
+        for (source, _), found in results(lambda job: inspect(job[0].read_bytes()), jobs):
+            show(source, found)
         return 1 if failures else 0
 
     if args.check:
         flagged = 0
-        results = run_all(lambda path: remaining(path.read_bytes()), photos, args.jobs)
-        for source, found, error in results:
-            if error:
-                fail(source, error)
-            elif found:
+        for (source, _), found in results(lambda job: remaining(job[0].read_bytes()), jobs):
+            if found:
                 flagged += 1
-                print(f"{source}: has metadata ({', '.join(found).lower()})")
+                print(printable(f"{source}: has metadata ({', '.join(found).lower()})"))
         print(f"{len(jobs)} checked, {flagged} with metadata, {failures} failed")
         return 1 if flagged or failures else 0
 
@@ -337,13 +338,9 @@ def main(argv=None) -> int:
             ready.append((source, dest))
     cleaned = 0
     label = "would remove" if args.dry_run else "removed"
-    results = run_all(lambda pair: clean(*pair, args), ready, args.jobs)
-    for (source, dest), categories, error in results:
-        if error:
-            fail(source, error)
-            continue
+    for (source, dest), categories in results(lambda pair: clean(*pair, args), ready):
         cleaned += 1
-        print(f"{source} -> {dest}")
+        print(printable(f"{source} -> {dest}"))
         print(f"  {label}: {categories}")
 
     verb = "would be cleaned" if args.dry_run else "cleaned"

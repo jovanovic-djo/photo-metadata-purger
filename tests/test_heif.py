@@ -3,15 +3,12 @@ import random
 
 import pillow_heif
 import pytest
+from helpers import SECRET, XMP, load
 from PIL import Image
 
 from photo_metadata_purger import PurgeError, purge
 from photo_metadata_purger.heif import _Meta, _top_level
 
-pillow_heif.register_heif_opener()
-
-SECRET = b"SECRET-CAMERA"
-XMP = b"<x:xmpmeta xmlns:x='adobe:ns:meta/'>SECRET-CAMERA</x:xmpmeta>"
 ALPHA = b"urn:mpeg:hevc:2015:auxid:1"
 DEPTH = b"urn:mpeg:hevc:2015:auxid:2"
 
@@ -25,12 +22,6 @@ def make(fmt, mode="RGB", size=(64, 48), **options):
     buffer = io.BytesIO()
     image.save(buffer, fmt, exif=exif, xmp=XMP, **options)
     return buffer.getvalue()
-
-
-def load(data):
-    image = Image.open(io.BytesIO(data))
-    image.load()
-    return image
 
 
 def item_types(data):

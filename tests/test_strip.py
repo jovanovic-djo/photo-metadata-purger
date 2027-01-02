@@ -1,14 +1,12 @@
 import io
-import struct
 
 import pytest
+from helpers import SECRET, XMP, jpeg_segment, load
 from PIL import Image, ImageCms, PngImagePlugin
 
 from photo_metadata_purger import PurgeError, purge
 
-SECRET = b"SECRET-CAMERA"
 ICC = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
-XMP = b"<x:xmpmeta xmlns:x='adobe:ns:meta/'>SECRET-CAMERA</x:xmpmeta>"
 
 
 def make(fmt, orientation=6, mode="RGB", **options):
@@ -30,12 +28,6 @@ def make(fmt, orientation=6, mode="RGB", **options):
     buffer = io.BytesIO()
     image.save(buffer, fmt, exif=exif, icc_profile=ICC, **options)
     return buffer.getvalue()
-
-
-def load(data):
-    image = Image.open(io.BytesIO(data))
-    image.load()
-    return image
 
 
 CASES = [
@@ -78,8 +70,7 @@ def test_drops_trailing_data(fmt):
 
 def test_drops_jpeg_vendor_segments():
     data = make("JPEG")
-    payload = b"MPF\x00" + SECRET
-    segment = b"\xff\xe2" + struct.pack(">H", len(payload) + 2) + payload
+    segment = jpeg_segment(0xE2, b"MPF\x00" + SECRET)
     assert purge(data[:2] + segment + data[2:]) == purge(data)
 
 
