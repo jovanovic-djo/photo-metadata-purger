@@ -5,6 +5,8 @@ import os
 import shutil
 import sys
 import tempfile
+import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .errors import PurgeError
@@ -12,6 +14,7 @@ from .inspect import inspect, remaining
 from .strip import purge
 
 SUFFIX = "_clean"
+DEFAULT_JOBS = min(4, os.cpu_count() or 1)
 SUPPORTED = {
     ".jpg", ".jpeg", ".jpe", ".jfif", ".png", ".webp",
     ".heic", ".heif", ".hif", ".avif",
@@ -21,6 +24,13 @@ UNSUPPORTED = {
     ".tif", ".tiff", ".gif", ".jxl",
     ".dng", ".cr2", ".cr3", ".nef", ".arw", ".orf", ".rw2", ".raf",
 }
+
+
+def job_count(text: str) -> int:
+    count = int(text)
+    if not 1 <= count <= 64:
+        raise argparse.ArgumentTypeError("must be between 1 and 64")
+    return count
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -33,6 +43,10 @@ def build_parser() -> argparse.ArgumentParser:
     where = parser.add_mutually_exclusive_group()
     where.add_argument("-o", "--output-dir", type=Path, help="write cleaned copies here")
     where.add_argument("--in-place", action="store_true", help="overwrite the originals")
+    parser.add_argument(
+        "-j", "--jobs", type=job_count, default=DEFAULT_JOBS, metavar="N",
+        help=f"work on N photos at the same time (default: {DEFAULT_JOBS})",
+    )
     parser.add_argument("-r", "--recursive", action="store_true", help="include subfolders")
     parser.add_argument("-f", "--force", action="store_true", help="replace existing copies")
     parser.add_argument(
@@ -87,18 +101,92 @@ def write_atomic(dest: Path, data: bytes, mode_from: Path) -> None:
         raise
 
 
-def neutral_path(folder: Path, ending: str, written: set) -> Path:
-    """Return the first unused numbered path in a folder."""
-    number = 1
+def path_key(path: Path):
+    """Return a value that is equal for paths naming the same file."""
+    resolved = path.resolve()
+    if sys.platform == "darwin":  # usually ignores case and accent encoding
+        return unicodedata.normalize("NFC", str(resolved)).casefold()
+    return resolved
+
+
+def neutral_path(folder: Path, ending: str, reserved: set, counters: dict) -> Path:
+    """Return the next unused numbered path in a folder."""
     while True:
+        number = counters[folder, ending] = counters.get((folder, ending), 0) + 1
         path = folder / f"photo_{number:04}{ending}"
-        if not path.exists() and path.resolve() not in written:
+        if not path.exists() and path_key(path) not in reserved:
             return path
-        number += 1
 
 
-def show(source: Path) -> None:
-    found = inspect(source.read_bytes())
+def plan(jobs: list, args):
+    """Yield (source, destination, problem) for each photo.
+
+    Every destination is settled before any photo is cleaned, so that photos
+    cleaned at the same time can never write to the same file.
+    """
+    sources = {path_key(source) for source, _ in jobs}
+    reserved = set()
+    counters = {}
+    for source, relative in jobs:
+        if args.in_place:
+            dest = source.resolve()  # follow symlinks instead of replacing them
+            if path_key(dest) not in reserved:  # the same photo may be named twice
+                reserved.add(path_key(dest))
+                yield source, dest, None
+            continue
+        if args.output_dir:
+            dest = args.output_dir / relative
+        else:
+            dest = source.with_name(source.stem + SUFFIX + source.suffix)
+        if args.rename:
+            ending = source.suffix.lower()
+            if not args.output_dir:
+                ending = SUFFIX + ending  # so that later runs skip it
+            dest = neutral_path(dest.parent, ending, reserved, counters)
+
+        if path_key(dest) in sources:
+            yield source, dest, f"would overwrite an original: {dest}"
+        elif path_key(dest) in reserved:
+            yield source, dest, f"another photo uses the same output name: {dest}"
+        elif dest.exists() and not args.force:
+            yield source, dest, f"{dest} already exists (use --force to replace it)"
+        else:
+            reserved.add(path_key(dest))
+            yield source, dest, None
+
+
+def clean(source: Path, dest: Path, args) -> str:
+    """Clean one photo and return the names of the categories removed."""
+    original = source.read_bytes()
+    result = purge(original)
+    if not args.dry_run and not (args.in_place and result == original):
+        write_atomic(dest, result, source)
+    try:
+        return ", ".join(inspect(original)).lower() or "nothing found"
+    except PurgeError:
+        return "unknown"
+
+
+def run_all(function, items: list, count: int):
+    """Yield (item, result, error) in order, working on several items at once."""
+
+    def attempt(item):
+        try:
+            return item, function(item), None
+        except (PurgeError, OSError) as exc:
+            return item, None, exc
+
+    if count == 1 or len(items) < 2:
+        yield from map(attempt, items)
+        return
+    pool = ThreadPoolExecutor(min(count, len(items)))
+    try:
+        yield from pool.map(attempt, items)
+    finally:
+        pool.shutdown(cancel_futures=True)  # after Ctrl+C, start no more photos
+
+
+def show(source: Path, found: dict) -> None:
     print(source if found else f"{source}: no metadata found")
     for category, entries in found.items():
         print(f"  {category}")
@@ -161,72 +249,44 @@ def main(argv=None) -> int:
         else:
             fail(path, "not found")
 
+    photos = [source for source, _ in jobs]
     if args.show:
-        for source, _ in jobs:
-            try:
-                show(source)
-            except (PurgeError, OSError) as exc:
-                fail(source, exc)
+        results = run_all(lambda path: inspect(path.read_bytes()), photos, args.jobs)
+        for source, found, error in results:
+            if error:
+                fail(source, error)
+            else:
+                show(source, found)
         return 1 if failures else 0
 
     if args.check:
         flagged = 0
-        for source, _ in jobs:
-            try:
-                found = remaining(source.read_bytes())
-            except (PurgeError, OSError) as exc:
-                fail(source, exc)
-                continue
-            if found:
+        results = run_all(lambda path: remaining(path.read_bytes()), photos, args.jobs)
+        for source, found, error in results:
+            if error:
+                fail(source, error)
+            elif found:
                 flagged += 1
                 print(f"{source}: has metadata ({', '.join(found).lower()})")
         print(f"{len(jobs)} checked, {flagged} with metadata, {failures} failed")
         return 1 if flagged or failures else 0
 
-    sources = {source.resolve() for source, _ in jobs}
-    written = set()
-    cleaned = 0
-    for source, relative in jobs:
-        if args.in_place:
-            dest = source.resolve()  # follow symlinks instead of replacing them
-        elif args.output_dir:
-            dest = args.output_dir / relative
+    ready = []
+    for source, dest, problem in plan(jobs, args):
+        if problem:
+            fail(source, problem)
         else:
-            dest = source.with_name(source.stem + SUFFIX + source.suffix)
-
-        if args.rename:
-            ending = source.suffix.lower()
-            if not args.output_dir:
-                ending = SUFFIX + ending  # so that later runs skip it
-            dest = neutral_path(dest.parent, ending, written)
-
-        if not args.in_place:
-            if dest.resolve() in sources:
-                fail(source, f"would overwrite an original: {dest}")
-                continue
-            if dest.resolve() in written:
-                fail(source, f"another photo was already written to {dest}")
-                continue
-            if dest.exists() and not args.force:
-                fail(source, f"{dest} already exists (use --force to replace it)")
-                continue
-        try:
-            original = source.read_bytes()
-            result = purge(original)
-            if not args.dry_run and not (args.in_place and result == original):
-                write_atomic(dest, result, source)
-        except (PurgeError, OSError) as exc:
-            fail(source, exc)
+            ready.append((source, dest))
+    cleaned = 0
+    label = "would remove" if args.dry_run else "removed"
+    results = run_all(lambda pair: clean(*pair, args), ready, args.jobs)
+    for (source, dest), categories, error in results:
+        if error:
+            fail(source, error)
             continue
-        written.add(dest.resolve())
         cleaned += 1
         print(f"{source} -> {dest}")
-        try:
-            categories = ", ".join(inspect(original)).lower()
-        except PurgeError:
-            categories = "unknown"
-        label = "would remove" if args.dry_run else "removed"
-        print(f"  {label}: {categories or 'nothing found'}")
+        print(f"  {label}: {categories}")
 
     verb = "would be cleaned" if args.dry_run else "cleaned"
     print(f"{cleaned} {verb}, {failures} failed")
