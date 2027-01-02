@@ -4,6 +4,7 @@ Each format uses an allowlist: anything not known to affect rendering is dropped
 Orientation is the one EXIF value kept, in a freshly built minimal EXIF block.
 """
 
+import re
 import struct
 import zlib
 
@@ -12,6 +13,9 @@ from .heif import is_heif, purge_heif
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 EXIF_HEADER = b"Exif\x00\x00"
+# Inside image data, 0xFF is followed by 0x00 (a literal 0xFF), a restart marker
+# (0xD0-0xD7) or padding (0xFF). Anything else is the next marker.
+JPEG_SCAN_END = re.compile(rb"\xff[^\x00\xd0-\xd7\xff]", re.DOTALL)
 
 PNG_KEEP = {
     b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS",
@@ -131,17 +135,10 @@ def _purge_jpeg(data: bytes) -> bytes:
 
 def _jpeg_scan_end(data: bytes, pos: int) -> int:
     """Return the offset of the marker that ends the entropy-coded data."""
-    while True:
-        pos = data.find(b"\xff", pos)
-        if pos < 0 or pos + 1 >= len(data):
-            raise PurgeError("truncated JPEG")
-        following = data[pos + 1]
-        if following == 0xFF:
-            pos += 1
-        elif following == 0x00 or 0xD0 <= following <= 0xD7:
-            pos += 2  # stuffed byte or restart marker
-        else:
-            return pos
+    marker = JPEG_SCAN_END.search(data, pos)
+    if marker is None:
+        raise PurgeError("truncated JPEG")
+    return marker.start()
 
 
 # --- PNG --------------------------------------------------------------------

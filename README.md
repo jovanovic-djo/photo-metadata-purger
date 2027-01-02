@@ -25,6 +25,9 @@ photo-purge -r --rename holiday/ -o cleaned/   # also gives copies neutral names
 photo-purge --dry-run -r holiday/      # writes nothing
 ```
 
+Several photos are processed at the same time. Use `--jobs 1` to do one at a time,
+or a higher number on a fast disk.
+
 Existing copies are only replaced with `--force`. The exit code is 1 if any
 photo could not be cleaned.
 
