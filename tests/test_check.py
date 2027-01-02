@@ -1,16 +1,12 @@
 import io
-import struct
 
-import pillow_heif
 import pytest
+from helpers import FORMATS, box, jpeg_segment
 from PIL import Image
 
 from photo_metadata_purger import PurgeError, purge, remaining
 from photo_metadata_purger.cli import main
 
-pillow_heif.register_heif_opener()
-
-FORMATS = ["JPEG", "PNG", "WEBP", "HEIF", "AVIF"]
 
 
 def make(fmt, tagged=True):
@@ -37,13 +33,13 @@ def test_trailing_data_is_reported(fmt):
 
 def test_unknown_data_is_reported():
     jpeg = purge(make("JPEG"))
-    vendor = b"\xff\xe2" + struct.pack(">H", 8) + b"SECRET"
+    vendor = jpeg_segment(0xE2, b"SECRET")
     assert "Other" in remaining(jpeg[:2] + vendor + jpeg[2:])
     # --show accepts this colour marker, but its extra bytes would be removed.
-    adobe = b"\xff\xee" + struct.pack(">H", 15) + b"Adobe" + bytes(7) + b"X"
+    adobe = jpeg_segment(0xEE, b"Adobe" + bytes(7) + b"X")
     assert remaining(jpeg[:2] + adobe + jpeg[2:]) == {"Other": [("Unrecognised data", "")]}
     heif = purge(make("HEIF"))
-    assert remaining(heif + struct.pack(">I", 14) + b"mpvdSECRET") == {
+    assert remaining(heif + box(b"mpvd", b"SECRET")) == {
         "Other": [("HEIF section", "mpvd")]
     }
 
